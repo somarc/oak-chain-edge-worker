@@ -60,11 +60,7 @@ const SOURCE_CONTRACT_VERSIONS = Object.freeze({
   '/v1/explorer/content/clusters/{clusterId}/provenance': 'explorer.content.v1',
   '/v1/events/recent': 'events.recent.v1',
   '/v1/events/stats': 'events.stats.v1',
-  '/v1/config/osgi': 'config.osgi.v1',
-  '/v1/config/osgi/schema': 'config.osgi.schema.v1',
-  '/v1/config/osgi/sources': 'config.osgi.sources.v1',
-  '/v1/config/osgi/coverage': 'config.osgi.coverage.v1',
-  '/v1/config/osgi/delta': 'config.osgi.delta.v1',
+  '/v1/config': 'config.v1',
   '/v1/blockchain/config': 'blockchain.config.v1',
   '/v1/gc/status': 'gc.status.v2',
   '/v1/explorer/proposals/{proposalId}': 'explorer.v1',
@@ -1305,7 +1301,7 @@ function staticExplorerIndex() {
       { method: 'GET', path: '/v1/explorer/content/clusters/{clusterId}/tree', category: 'Explorer', description: 'Cluster-scoped content tree browse', surfaceClass: 'source', replacement: '/ops/v1/explorer/content/clusters/{clusterId}/tree' },
       { method: 'GET', path: '/v1/explorer/content/clusters/{clusterId}/node', category: 'Explorer', description: 'Cluster-scoped node detail', surfaceClass: 'source', replacement: '/ops/v1/explorer/content/clusters/{clusterId}/node' },
       { method: 'GET', path: '/v1/explorer/content/clusters/{clusterId}/provenance', category: 'Explorer', description: 'Cluster-scoped provenance and authority facts', surfaceClass: 'source', replacement: '/ops/v1/explorer/content/clusters/{clusterId}/provenance' },
-      { method: 'GET', path: '/v1/config/osgi', category: 'Configuration', description: 'Effective OSGi config values', surfaceClass: 'source', replacement: '/ops/v1/config/osgi' },
+      { method: 'GET', path: '/v1/config', category: 'Configuration', description: 'Effective configuration per PID: type, default, value and source', surfaceClass: 'source', replacement: '/ops/v1/config' },
     ],
   };
 }
@@ -2462,33 +2458,6 @@ export function handle(req, res) {
     return;
   }
 
-  if (path === '/ops/v1/config/osgi/delta' && MODE === 'static') {
-    sendJson(res, 200, envelope({
-      contractVersion: 'config.osgi.delta.v1',
-      generatedAtMs: Date.now(),
-      summary: {
-        totalKeys: 89,
-        changedKeys: 3,
-        unchangedKeys: 86,
-        expertOnlyChanged: 1,
-        guardedChanged: 2,
-        safeChanged: 0,
-      },
-      changed: [
-        {
-          key: 'proposalQueueTuning.release_mode',
-          current: 'adaptive-active',
-          default: 'adaptive-active',
-          risk: 'guarded',
-          reloadMode: 'runtime-readable',
-          changed: false,
-          justification: 'Adaptive release is the canonical runtime policy.',
-        },
-      ],
-    }));
-    return;
-  }
-
   if (path === '/ops/v1/gc/status' && MODE === 'static') {
     sendJson(res, 200, envelope({
       contractVersion: 'gc.status.v2',
@@ -2595,23 +2564,8 @@ export function handle(req, res) {
     return;
   }
 
-  if (path === '/ops/v1/config/osgi' && MODE === 'static') {
-    sendJson(res, 200, envelope({ contractVersion: 'config.osgi.v1', values: {} }));
-    return;
-  }
-
-  if (path === '/ops/v1/config/osgi/schema' && MODE === 'static') {
-    sendJson(res, 200, envelope({ contractVersion: 'config.osgi.schema.v1', schema: {} }));
-    return;
-  }
-
-  if (path === '/ops/v1/config/osgi/sources' && MODE === 'static') {
-    sendJson(res, 200, envelope({ contractVersion: 'config.osgi.sources.v1', sources: {} }));
-    return;
-  }
-
-  if (path === '/ops/v1/config/osgi/coverage' && MODE === 'static') {
-    sendJson(res, 200, envelope({ contractVersion: 'config.osgi.coverage.v1', coverage: {} }));
+  if (path === '/ops/v1/config' && MODE === 'static') {
+    sendJson(res, 200, envelope({ contractVersion: 'config.v1', generatedAtMs: Date.now(), appliesOn: 'restart', pids: [] }));
     return;
   }
 
@@ -2857,24 +2811,8 @@ export function handle(req, res) {
         sendJson(res, 200, envelope(await resolveTransactionsSummary()));
         return;
       }
-      if (path === '/ops/v1/config/osgi') {
-        sendJson(res, 200, envelope(await upstreamGetUnwrapped('/v1/config/osgi')));
-        return;
-      }
-      if (path === '/ops/v1/config/osgi/schema') {
-        sendJson(res, 200, envelope(await upstreamGetUnwrapped('/v1/config/osgi/schema')));
-        return;
-      }
-      if (path === '/ops/v1/config/osgi/sources') {
-        sendJson(res, 200, envelope(await upstreamGetUnwrapped('/v1/config/osgi/sources')));
-        return;
-      }
-      if (path === '/ops/v1/config/osgi/coverage') {
-        sendJson(res, 200, envelope(await upstreamGetUnwrapped('/v1/config/osgi/coverage')));
-        return;
-      }
-      if (path === '/ops/v1/config/osgi/delta') {
-        sendJson(res, 200, envelope(await upstreamGetUnwrapped('/v1/config/osgi/delta')));
+      if (path === '/ops/v1/config') {
+        sendJson(res, 200, envelope(await upstreamGetUnwrapped('/v1/config')));
         return;
       }
       if (path === '/ops/v1/blockchain/config') {
