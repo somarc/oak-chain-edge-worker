@@ -14,15 +14,20 @@ const files = [
 const checks = [
   {
     name: 'raw Aeron fetch',
-    regex: /upstreamGet(?:FromBase|Unwrapped|Snapshot)?\(\s*['"]\/v1\/aeron\//g,
+    regex: /upstreamGet(?:FromBase|Unwrapped|Snapshot|Source)?\(\s*['"`]\/v1\/aeron\//g,
   },
   {
     name: 'raw health fetch',
-    regex: /upstreamGet(?:FromBase|Unwrapped|Snapshot)?\(\s*['"]\/health(?:\/deep)?(?:[?'"]|$)/g,
+    regex: /upstreamGet(?:FromBase|Unwrapped|Snapshot|Source)?\(\s*['"`]\/health(?:[/?'"`]|$)/g,
+  },
+  {
+    // Removed by validator API step B: /v1/proposals/{id}/status and /v1/events/stream?format=ops replace them.
+    name: 'removed validator route',
+    regex: /(?<!\/ops)\/v1\/explorer\/proposals\/|\/v1\/ops\/events\/stream/g,
   },
   {
     name: 'raw explorer/api fetch',
-    regex: /upstreamGet(?:FromBase|Unwrapped|Snapshot)?\(\s*['"]\/api\//g,
+    regex: /upstreamGet(?:FromBase|Unwrapped|Snapshot|Source)?\(\s*['"`]\/api\//g,
   },
 ];
 

@@ -63,7 +63,8 @@ const SOURCE_CONTRACT_VERSIONS = Object.freeze({
   '/v1/config': 'config.v1',
   '/v1/blockchain/config': 'blockchain.config.v1',
   '/v1/gc/status': 'gc.status.v2',
-  '/v1/explorer/proposals/{proposalId}': 'explorer.v1',
+  // Governed but unversioned: the proposal status carries no contractVersion of its own.
+  '/v1/proposals/{proposalId}/status': null,
   '/v1/explorer/wallets/{walletAddress}': 'explorer.v1',
 });
 const EXPLORER_CACHE = new ExplorerNamespaceCache({
@@ -80,7 +81,6 @@ let explorerInvalidationSinceMs = 0;
 const FORBIDDEN_UPSTREAM_PREFIXES = Object.freeze([
   '/v1/aeron/',
   '/api/',
-  '/health/deep',
   '/segments/',
   '/journal.log',
   '/manifest',
@@ -245,80 +245,26 @@ function findValidatorIdentityForNode(node, identities) {
   return null;
 }
 
-function parsePendingEpochStats(statsText) {
-  if (typeof statsText !== 'string') {
-    return { pendingProposals: null, pendingEpochs: null, totalQueued: null };
-  }
-  const pendingProposalsMatch = statsText.match(/Pending Proposals:\s*(\d+)/i);
-  const pendingEpochsMatch = statsText.match(/Pending Epochs:\s*(\d+)/i);
-  const totalQueuedMatch = statsText.match(/Total Queued:\s*(\d+)/i);
-  return {
-    pendingProposals: pendingProposalsMatch ? Number(pendingProposalsMatch[1]) : null,
-    pendingEpochs: pendingEpochsMatch ? Number(pendingEpochsMatch[1]) : null,
-    totalQueued: totalQueuedMatch ? Number(totalQueuedMatch[1]) : null,
-  };
-}
-
-function parseBackpressureStats(statsText) {
-  if (typeof statsText !== 'string') {
-    return {
-      pending: null,
-      max: null,
-      active: null,
-      sent: null,
-      acked: null,
-    };
-  }
-  const parseIntByKey = (key) => {
-    const match = statsText.match(new RegExp(`${key}=(\\d+)`, 'i'));
-    return match ? Number(match[1]) : null;
-  };
-  const activeMatch = statsText.match(/active=(true|false)/i);
-  return {
-    pending: parseIntByKey('pending'),
-    max: parseIntByKey('max'),
-    active: activeMatch ? activeMatch[1].toLowerCase() === 'true' : null,
-    sent: parseIntByKey('sent'),
-    acked: parseIntByKey('acked'),
-  };
-}
-
 function resolveQueueSignals(queue) {
-  const pendingStats = parsePendingEpochStats(pick(queue, ['pendingEpochStats'], ''));
-  const backpressureStats = parseBackpressureStats(pick(queue, ['backpressureStats'], ''));
-
   const queuePending = Math.max(
     toNum(pick(queue, ['pendingCount', 'pending'], 0), 0),
     toNum(pick(queue, ['batchQueueSize'], 0), 0),
-    toNum(pendingStats.pendingProposals, 0),
   );
   const mempool = toNum(
     pick(queue, ['mempoolPendingCount', 'mempoolCount', 'mempool', 'mempoolSize', 'unverifiedQueueSize'], 0),
     0,
   );
-  const backpressurePending = Math.max(
-    toNum(pick(queue, ['backpressurePendingCount'], 0), 0),
-    toNum(backpressureStats.pending, 0),
-  );
-  const backpressureMax = Math.max(
-    toNum(pick(queue, ['backpressureMaxPending'], 0), 0),
-    toNum(backpressureStats.max, 0),
-  );
-  const pendingEpochs = toNum(pendingStats.pendingEpochs, 0);
-  const totalQueuedFromStats = toNum(pendingStats.totalQueued, null);
 
   return {
     queuePending,
     mempool,
-    backpressurePending,
-    backpressureMax,
-    backpressureActive: Boolean(
-      pick(queue, ['backpressureActive'], false) || backpressureStats.active === true,
-    ),
-    backpressureSent: toNum(backpressureStats.sent, 0),
-    backpressureAcked: toNum(backpressureStats.acked, 0),
-    pendingEpochs,
-    totalQueuedFromStats,
+    backpressurePending: Math.max(toNum(pick(queue, ['backpressurePendingCount'], 0), 0), 0),
+    backpressureMax: Math.max(toNum(pick(queue, ['backpressureMaxPending'], 0), 0), 0),
+    backpressureActive: Boolean(pick(queue, ['backpressureActive'], false)),
+    backpressureSent: toNum(pick(queue, ['backpressureSentCount'], 0), 0),
+    backpressureAcked: toNum(pick(queue, ['backpressureAckedCount'], 0), 0),
+    // The validator reports no pending-epoch counter; kept at 0 for the epoch overlay fields.
+    pendingEpochs: 0,
   };
 }
 
@@ -488,13 +434,14 @@ async function consumeExplorerInvalidationStream() {
   }
 
   const params = new URLSearchParams();
+  params.set('format', 'ops');
   params.set('types', EXPLORER_INVALIDATION_TYPES);
   params.set('path', EXPLORER_INVALIDATION_PATH);
   if (explorerInvalidationSinceMs > 0) {
     params.set('since', String(explorerInvalidationSinceMs));
   }
 
-  const target = `${UPSTREAM_BASE}/v1/ops/events/stream?${params.toString()}`;
+  const target = `${UPSTREAM_BASE}/v1/events/stream?${params.toString()}`;
   const response = await fetch(target, {
     headers: {
       ...buildUpstreamHeaders(),
@@ -884,7 +831,17 @@ async function resolveExplorerIndex() {
 }
 
 async function resolveExplorerProposal(proposalId, leaderBase = UPSTREAM_BASE) {
-  return upstreamGetUnwrapped(`/v1/explorer/proposals/${encodeURIComponent(proposalId)}`, leaderBase);
+  const status = await upstreamGetSource(`/v1/proposals/${encodeURIComponent(proposalId)}/status`, leaderBase);
+  const detail = {
+    contractVersion: 'explorer.v1',
+    generatedAtMs: Date.now(),
+    ...(status && typeof status === 'object' ? status : {}),
+  };
+  // The status route reports an unconfirmed block as -1; the explorer.v1 detail reports null.
+  if (detail.confirmedBlock === -1) {
+    detail.confirmedBlock = null;
+  }
+  return detail;
 }
 
 async function resolveExplorerWallet(walletAddress, leaderBase = UPSTREAM_BASE) {
@@ -1112,7 +1069,7 @@ async function resolveProposals() {
       finalizedEpoch: toNum(pick(queue, ['finalizedEpoch'], 0), 0),
       epochsUntilFinality: toNum(pick(queue, ['epochsUntilFinality'], 0), 0),
       pendingEpochs: signals.pendingEpochs,
-      totalQueued: signals.totalQueuedFromStats !== null ? signals.totalQueuedFromStats : totalProposals,
+      totalQueued: totalProposals,
     },
   };
 }
@@ -1236,7 +1193,7 @@ function staticProposalReleaseFlow() {
     epochCompatibility: {
       source: 'compatibility-epoch-overlay',
       pendingEpochs: 3,
-      pendingEpochStats: 'Pending Proposals: 270, Pending Epochs: 3, Total Queued: 12186',
+      pendingEpochStats: null,
       replacementEndpoint: '/ops/v1/proposals/release-flow',
     },
     note: 'Adaptive release view shown with epoch compatibility metadata for operators still tracking finality cadence.',
@@ -1295,7 +1252,7 @@ function staticExplorerIndex() {
     count: 8,
     endpoints: [
       { method: 'GET', path: '/v1/explorer/summary', category: 'Explorer', description: 'Explorer summary contract', surfaceClass: 'source', replacement: '/ops/v1/explorer/summary' },
-      { method: 'GET', path: '/v1/explorer/proposals/{proposalId}', category: 'Explorer', description: 'Explorer proposal detail', surfaceClass: 'source', replacement: '/ops/v1/explorer/proposals/{proposalId}' },
+      { method: 'GET', path: '/v1/proposals/{proposalId}/status', category: 'Explorer', description: 'Proposal status (source of the explorer proposal detail)', surfaceClass: 'source', replacement: '/ops/v1/explorer/proposals/{proposalId}' },
       { method: 'GET', path: '/v1/explorer/wallets/{walletAddress}', category: 'Explorer', description: 'Explorer wallet detail', surfaceClass: 'source', replacement: '/ops/v1/explorer/wallets/{walletAddress}' },
       { method: 'GET', path: '/v1/explorer/content/nav', category: 'Explorer', description: 'Cluster-aware content explorer navigation', surfaceClass: 'source', replacement: '/ops/v1/explorer/content/nav' },
       { method: 'GET', path: '/v1/explorer/content/clusters/{clusterId}/tree', category: 'Explorer', description: 'Cluster-scoped content tree browse', surfaceClass: 'source', replacement: '/ops/v1/explorer/content/clusters/{clusterId}/tree' },
@@ -1531,7 +1488,7 @@ async function resolveProposalReleaseFlow() {
     epochCompatibility: {
       source: 'compatibility-epoch-overlay',
       pendingEpochs: signals.pendingEpochs,
-      pendingEpochStats: pick(queue, ['pendingEpochStats'], null),
+      pendingEpochStats: null,
       replacementEndpoint: '/ops/v1/proposals/release-flow',
     },
     note: 'Adaptive verified-release view derived from aggregate queue stats fallback.',
@@ -1853,9 +1810,7 @@ async function resolveFinality() {
     epochsUntilFinality: toNum(pick(queue, ['epochsUntilFinality'], 0), 0),
     pendingProposals: signals.queuePending,
     pendingEpochs: signals.pendingEpochs,
-    totalQueued: signals.totalQueuedFromStats !== null
-      ? signals.totalQueuedFromStats
-      : toNum(pick(queue, ['totalProposals', 'writeProposals'], 0), 0),
+    totalQueued: toNum(pick(queue, ['totalProposals', 'writeProposals'], 0), 0),
     backpressurePending: signals.backpressurePending,
     totalFinalized: toNum(pick(queue, ['totalFinalizedCount'], 0), 0),
   };
@@ -2320,14 +2275,14 @@ export function handle(req, res) {
       backpressureMaxPending: 10000,
       backpressureActive: false,
       backpressurePendingCount: 0,
-      backpressureStats: 'BackpressureManager[sent=12000, acked=12000, pending=0, max=10000, active=false]',
+      backpressureSentCount: 12000,
+      backpressureAckedCount: 12000,
       persistencePendingChanges: 0,
       verifierErrorCount: 0,
       verifierQueueWaitMaxMs: 2,
       verifierQueueWaitAvgMs: 0,
       writeProposals: 12000,
       totalFinalizedCount: 12000,
-      pendingEpochStats: 'Current Epoch: 1002, Pending Epochs: 0, Pending Proposals: 0, Total Queued: 12000, Total Finalized: 12000, Batches Created: 480',
     }));
     return;
   }
