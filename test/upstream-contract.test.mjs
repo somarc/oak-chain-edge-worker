@@ -46,7 +46,10 @@ globalThis.fetch = async (input, init = {}) => {
 const { handleWebRequest } = await import('../src/ops-api-worker.mjs');
 
 async function get(path) {
-  const response = await handleWebRequest(new Request(`https://worker.example${path}`));
+  // No OPS_API_AUTH_TOKEN: the proxy takes the validator token inbound too.
+  const response = await handleWebRequest(new Request(`https://worker.example${path}`, {
+    headers: { authorization: 'Bearer validator-token' },
+  }));
   return { status: response.status, body: await response.json() };
 }
 

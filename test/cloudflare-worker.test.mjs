@@ -22,3 +22,10 @@ test('private leader hints fall back to the public upstream base', () => {
     'https://validator.example.com',
   );
 });
+
+test('a private upstream (local proxy) follows private member hints to the leader', () => {
+  assert.equal(
+    resolveReachableUpstreamBase('http://127.0.0.1:18092/', 'http://127.0.0.1:18090'),
+    'http://127.0.0.1:18092',
+  );
+});
