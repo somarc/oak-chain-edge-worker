@@ -33,14 +33,22 @@ const EXPLORER_REMOTE_CACHE_TTL_MS = Number(readEnv(
 const EXPLORER_LOCAL_FALLBACK_TTL_MS = Number(
   readEnv('OPS_EXPLORER_LOCAL_FALLBACK_TTL_MS', UPSTREAM_CACHE_TTL_MS),
 );
-const OPS_API_AUTH_TOKEN = readStringEnv(['OPS_API_AUTH_TOKEN', 'OAK_OPS_API_AUTH_TOKEN'], '');
-const OPS_RUNTIME_AUTH_TOKEN = readStringEnv(
-  ['OPS_RUNTIME_AUTH_TOKEN', 'OAK_OPS_RUNTIME_AUTH_TOKEN'],
-  OPS_API_AUTH_TOKEN,
-);
 const OPS_UPSTREAM_AUTH_TOKEN = readStringEnv(
   ['OPS_UPSTREAM_AUTH_TOKEN', 'OAK_OPS_UPSTREAM_AUTH_TOKEN'],
   '',
+);
+// Inbound auth. Static mode serves fixtures only and never calls upstream, so it is open unless a token is set.
+// Proxy mode serves what the validator guards with its token, so it always requires one: OPS_API_AUTH_TOKEN, or
+// else the validator token it already sends upstream (one token for both). Without either it refuses to start.
+const EXPLICIT_OPS_API_AUTH_TOKEN = readStringEnv(['OPS_API_AUTH_TOKEN', 'OAK_OPS_API_AUTH_TOKEN'], '');
+const OPS_API_AUTH_TOKEN = EXPLICIT_OPS_API_AUTH_TOKEN || (MODE === 'static' ? '' : OPS_UPSTREAM_AUTH_TOKEN);
+const OPS_API_AUTH_SOURCE = EXPLICIT_OPS_API_AUTH_TOKEN
+  ? 'OPS_API_AUTH_TOKEN'
+  : (OPS_API_AUTH_TOKEN ? 'OPS_UPSTREAM_AUTH_TOKEN (fallback)' : 'none');
+const INBOUND_AUTH_REQUIRED = MODE !== 'static';
+const OPS_RUNTIME_AUTH_TOKEN = readStringEnv(
+  ['OPS_RUNTIME_AUTH_TOKEN', 'OAK_OPS_RUNTIME_AUTH_TOKEN'],
+  OPS_API_AUTH_TOKEN,
 );
 const SOURCE_CONTRACT_VERSIONS = Object.freeze({
   '/v1/index': 'index.v1',
@@ -166,6 +174,14 @@ function isPrivateHostname(hostname) {
   return false;
 }
 
+function upstreamIsPrivate(base) {
+  try {
+    return isPrivateHostname(new URL(base).hostname);
+  } catch (_e) {
+    return false;
+  }
+}
+
 export function resolveReachableUpstreamBase(candidate, fallback = UPSTREAM_BASE) {
   const normalizedFallback = String(fallback || UPSTREAM_BASE).replace(/\/$/, '');
   try {
@@ -173,7 +189,9 @@ export function resolveReachableUpstreamBase(candidate, fallback = UPSTREAM_BASE
     if (!['http:', 'https:'].includes(parsed.protocol)) {
       return normalizedFallback;
     }
-    if (isPrivateHostname(parsed.hostname)) {
+    // A private hint is unreachable from an edge deployment with a public upstream, but it is exactly how
+    // a local proxy (private upstream, e.g. 127.0.0.1:8090) reaches the other members of its cluster.
+    if (isPrivateHostname(parsed.hostname) && !upstreamIsPrivate(normalizedFallback)) {
       return normalizedFallback;
     }
     return String(candidate || '').replace(/\/$/, '');
@@ -515,7 +533,23 @@ function ensureExplorerInvalidationLoop() {
   }
 }
 
+// OPS_CHAIN_MODE (default mock) only decides whether explorer reads are cached (sepolia/mainnet). The validator
+// knows its own mode, so its /v1/blockchain/config `mode` wins once it has answered.
+let explorerChainModeSynced = false;
+async function syncExplorerChainModeFromValidator() {
+  if (explorerChainModeSynced) return;
+  try {
+    const config = await upstreamGetUnwrapped('/v1/blockchain/config');
+    explorerChainModeSynced = true;
+    const mode = String(pick(config, ['mode'], '') || '').trim().toLowerCase();
+    if (mode) EXPLORER_CACHE.chainMode = mode;
+  } catch (_e) {
+    // Keep the configured mode and ask again on the next explorer read.
+  }
+}
+
 async function resolveCachedExplorerValue(cacheKey, loader, classify) {
+  await syncExplorerChainModeFromValidator();
   ensureExplorerInvalidationLoop();
   const cached = EXPLORER_CACHE.get({ cacheKey });
   if (cached) {
@@ -681,17 +715,154 @@ async function resolveLeaderUpstreamBase() {
   return UPSTREAM_BASE;
 }
 
+function memberIdOf(record, keys = ['nodeId', 'memberId']) {
+  for (const key of keys) {
+    const raw = pick(record, [key], null);
+    if (raw === null || raw === '') continue;
+    const n = Number(raw);
+    if (Number.isInteger(n) && n >= 0) return n;
+  }
+  return null;
+}
+
+function sameUrl(left, right) {
+  if (typeof left !== 'string' || typeof right !== 'string') return false;
+  return left.replace(/\/$/, '') === right.replace(/\/$/, '');
+}
+
+/**
+ * The leader, from each validator's own cluster snapshot (/v1/ops/snapshots/cluster `data`, built by the
+ * validator's AeronClusterStateView). Each snapshot reports the node's own `role` (`isLeader`), its `nodeId` /
+ * `memberId`, its own wallet (`validatorIdentity.walletAddress`) and its view of the others in `members[]` (a peer is
+ * LEADER there when it is the node's `currentLeader`). It carries no leaderNodeId.
+ *
+ * A node that reports itself LEADER is authoritative for its id and wallet. Status:
+ * - ok: exactly one node claims LEADER and no peer at the same or a later term names another;
+ * - unconfirmed: no reached node claims LEADER, but the peer views agree on one (the leader was not reached);
+ * - ambiguous: several nodes claim LEADER, or peer views disagree (split brain); see `candidates`;
+ * - none: no node claims LEADER and no peer names one.
+ *
+ * @param {Array<{base: string, snapshot: object|null}>} views one per node reached
+ */
+export function deriveLeader(views) {
+  const reports = (Array.isArray(views) ? views : [])
+    .filter((view) => view && view.snapshot && typeof view.snapshot === 'object')
+    .map((view) => {
+      const { snapshot } = view;
+      const nodeId = memberIdOf(snapshot);
+      const members = Array.isArray(pick(snapshot, ['members'], null)) ? snapshot.members : [];
+      const selfMember = members.find((m) => nodeId !== null && memberIdOf(m, ['memberId', 'nodeId']) === nodeId) || null;
+      const role = String(pick(snapshot, ['role'], snapshot.isLeader === true ? 'LEADER' : 'UNKNOWN')).toUpperCase();
+      return {
+        base: view.base,
+        snapshot,
+        nodeId,
+        role,
+        term: toNum(pick(snapshot, ['term', 'currentTerm'], -1), -1),
+        url: pick(selfMember, ['url'], view.base),
+        wallet: pick(pick(snapshot, ['validatorIdentity'], {}), ['walletAddress'], null)
+          || pick(selfMember, ['walletAddress', 'wallet'], null),
+        members,
+      };
+    });
+
+  const claims = [];
+  reports.filter((r) => r.role === 'LEADER').forEach((r) => {
+    const key = r.nodeId !== null ? `id:${r.nodeId}` : `url:${r.base}`;
+    if (!claims.some((c) => c.key === key)) claims.push({ ...r, key });
+  });
+
+  const votes = [];
+  reports.filter((r) => r.role !== 'LEADER').forEach((r) => {
+    const named = r.members.find((m) => String(pick(m, ['role'], '')).toUpperCase() === 'LEADER'
+      && !(r.nodeId !== null && memberIdOf(m, ['memberId', 'nodeId']) === r.nodeId));
+    if (!named) return;
+    const nodeId = memberIdOf(named, ['memberId', 'nodeId']);
+    const url = pick(named, ['url'], null);
+    votes.push({ key: nodeId !== null ? `id:${nodeId}` : `url:${url}`, nodeId, url, term: r.term, voter: r.nodeId });
+  });
+
+  const candidate = (c) => ({ nodeId: c.nodeId, url: c.url, term: c.term >= 0 ? c.term : null });
+  const result = (status, extra = {}) => ({
+    status, nodeId: null, wallet: null, url: null, base: null, term: null, snapshot: null, candidates: [], ...extra,
+  });
+
+  if (claims.length > 1) {
+    return result('ambiguous', { candidates: claims.map(candidate) });
+  }
+  if (claims.length === 1) {
+    const leader = claims[0];
+    // A follower still at an older term may name the previous leader; only a current view contradicts the claim.
+    const dissent = votes.filter((v) => v.key !== leader.key && !(leader.nodeId === null && sameUrl(v.url, leader.url))
+      && (leader.term < 0 || v.term < 0 || v.term >= leader.term));
+    if (dissent.length > 0) {
+      const others = [];
+      dissent.forEach((v) => { if (!others.some((o) => o.key === v.key)) others.push(v); });
+      return result('ambiguous', { candidates: [candidate(leader), ...others.map(candidate)] });
+    }
+    return result('ok', {
+      nodeId: leader.nodeId,
+      wallet: leader.wallet,
+      url: leader.url,
+      base: leader.base,
+      term: leader.term >= 0 ? leader.term : null,
+      snapshot: leader.snapshot,
+    });
+  }
+  const named = [];
+  votes.forEach((v) => { if (!named.some((n) => n.key === v.key)) named.push(v); });
+  if (named.length > 1) {
+    return result('ambiguous', { candidates: named.map(candidate) });
+  }
+  if (named.length === 1) {
+    return result('unconfirmed', {
+      nodeId: named[0].nodeId,
+      url: named[0].url,
+      term: Math.max(...votes.map((v) => v.term)) >= 0 ? Math.max(...votes.map((v) => v.term)) : null,
+    });
+  }
+  return result('none');
+}
+
+/** Each member's own cluster snapshot, fetched from the member's own address (the upstream first). */
+async function fetchClusterViews() {
+  const path = '/v1/ops/snapshots/cluster';
+  const primary = await upstreamGetSnapshot(path);
+  const views = [{ base: UPSTREAM_BASE, snapshot: primary }];
+  const selfId = memberIdOf(primary);
+  const seen = new Set([UPSTREAM_BASE]);
+  const bases = [];
+  (Array.isArray(pick(primary, ['members'], null)) ? primary.members : []).forEach((member) => {
+    const url = pick(member, ['url'], null);
+    if (typeof url !== 'string' || !url.length) return;
+    if (selfId !== null && memberIdOf(member, ['memberId', 'nodeId']) === selfId) return;
+    const base = resolveReachableUpstreamBase(url);
+    if (seen.has(base)) return;
+    seen.add(base);
+    bases.push(base);
+  });
+  const settled = await Promise.allSettled(bases.map((base) => upstreamGetSnapshot(path, base)));
+  settled.forEach((outcome, index) => {
+    views.push({ base: bases[index], snapshot: outcome.status === 'fulfilled' ? outcome.value : null });
+  });
+  return views;
+}
+
 async function resolveOverview() {
-  const leaderBase = await resolveLeaderUpstreamBase();
-  const [consensus, cluster, queue, replication] = await Promise.all([
-    upstreamGet('/v1/consensus/status'),
-    upstreamGetSnapshot('/v1/ops/snapshots/cluster', leaderBase),
+  const views = await fetchClusterViews();
+  const leader = deriveLeader(views);
+  // Leader-scoped data comes from the leader's own address; without a reached leader, from the upstream.
+  const leaderBase = leader.status === 'ok' ? leader.base : UPSTREAM_BASE;
+  const cluster = leader.status === 'ok' ? leader.snapshot : views[0].snapshot;
+  const [consensus, queue, replication] = await Promise.all([
+    upstreamGetSource('/v1/consensus/status', leaderBase),
     upstreamGetSnapshot('/v1/ops/snapshots/queue', leaderBase),
     upstreamGetSnapshot('/v1/ops/snapshots/replication', leaderBase),
   ]);
 
-  const leaderNodeId = pick(cluster, ['leaderNodeId', 'leader', 'leaderId'], 0);
-  const term = pick(cluster, ['term', 'currentTerm'], pick(raftLike(cluster), ['currentTerm'], 0));
+  const term = leader.term !== null
+    ? leader.term
+    : pick(cluster, ['term', 'currentTerm'], pick(consensus, ['currentTerm'], 0));
   const nodes = pick(cluster, ['nodes', 'members', 'validators'], []);
   const reachableNodes = Array.isArray(nodes)
     ? nodes.filter((n) => pick(n, ['reachable', 'online'], true)).length
@@ -701,19 +872,24 @@ async function resolveOverview() {
     reachableNodes,
   );
   const currentRole = String(
-    pick(cluster, ['role'], pick(consensus, ['currentRole'], pick(findLeader(nodes), ['role'], 'UNKNOWN'))),
+    pick(cluster, ['role'], pick(consensus, ['currentRole'], 'UNKNOWN')),
   ).toUpperCase();
-  const status = reachableValidators > 0 ? 'healthy' : 'degraded';
+  const leaderSettled = leader.status === 'ok' || leader.status === 'unconfirmed';
+  const status = reachableValidators > 0 && leaderSettled ? 'healthy' : 'degraded';
   const signals = resolveQueueSignals(queue);
 
   return {
     status,
     leader: {
-      nodeId: toNum(leaderNodeId, 0),
-      wallet: String(pick(consensus, ['leaderWallet', 'walletAddress'], pick(findLeader(nodes), ['walletAddress'], 'unknown'))),
-      role: currentRole,
+      // null when no single leader is known (status none or ambiguous); never a guessed node 0.
+      nodeId: leader.nodeId,
+      wallet: String(leader.wallet || 'unknown'),
+      role: leaderSettled ? 'LEADER' : 'UNKNOWN',
       term: toNum(term, 0),
       since: pick(consensus, ['leaderSince', 'lastLeaderChangeAt'], nowIso()),
+      status: leader.status,
+      url: leader.url,
+      ...(leader.status === 'ambiguous' ? { candidates: leader.candidates } : {}),
     },
     cluster: {
       nodeCount: Array.isArray(nodes) ? nodes.length : toNum(pick(consensus, ['clusterSize'], 0), 0),
@@ -753,7 +929,7 @@ async function resolveHeader() {
   const runtimeAeron = pick(runtimeSnapshot, ['aeron'], {});
   const identities = normalizeValidatorIdentities(pick(runtimeAeron, ['validatorIdentities'], {}));
   const normalizedMembers = normalizeNodeIds(pick(cluster, ['members', 'nodes', 'validators'], []));
-  const selfMemberId = toNum(pick(cluster, ['memberId'], pick(cluster, ['leaderNodeId', 'leader'], 0)), 0);
+  const selfMemberId = toNum(pick(cluster, ['nodeId'], pick(cluster, ['memberId'], 0)), 0);
   const role = String(
     pick(cluster, ['role'], pick(consensus, ['currentRole'], 'FOLLOWER')),
   ).toUpperCase();
@@ -899,15 +1075,6 @@ async function resolveExplorerContentProvenance(clusterId, logicalPath = '/oak-c
   );
 }
 
-function findLeader(nodes) {
-  if (!Array.isArray(nodes)) return null;
-  return nodes.find((n) => String(pick(n, ['role'], '')).toUpperCase() === 'LEADER') || null;
-}
-
-function raftLike(cluster) {
-  return pick(cluster, ['electionMetrics'], {});
-}
-
 async function resolveCluster() {
   const leaderBase = await resolveLeaderUpstreamBase();
   const [cluster, runtimeSnapshot] = await Promise.all([
@@ -921,7 +1088,8 @@ async function resolveCluster() {
   return {
     clusterState: pick(cluster, ['clusterState', 'state'], pick(cluster.health || {}, ['status'], 'unknown')),
     term: toNum(pick(cluster, ['term', 'currentTerm'], 0), 0),
-    leaderNodeId: toNum(pick(cluster, ['leaderNodeId', 'leader', 'leaderId'], leaderNode ? leaderNode.nodeId : 0), 0),
+    // The snapshot carries no leaderNodeId: the leader is the member whose role is LEADER, or null.
+    leaderNodeId: leaderNode ? toNum(leaderNode.nodeId, null) : null,
     nodes: Array.isArray(nodes) ? nodes.map((node) => {
       const identity = findValidatorIdentityForNode(node, identities);
       return ({
@@ -1962,10 +2130,40 @@ function isRuntimeLane(path) {
   return String(path || '').startsWith('/ops/v1/runtime/');
 }
 
-function readBearerToken(headerValue) {
+// The token in an Authorization header: what follows `Bearer `, or the header itself. The validator accepts both
+// forms (AuthTokenValidator.presentedToken), and the infra scripts send the bare one.
+function readPresentedToken(headerValue) {
   if (typeof headerValue !== 'string') return null;
-  const match = headerValue.match(/^Bearer\s+(.+)$/i);
-  return match ? match[1].trim() : null;
+  const value = headerValue.trim();
+  if (!value) return null;
+  const match = value.match(/^Bearer\s+(.+)$/i);
+  const token = match ? match[1].trim() : value;
+  return token.length > 0 ? token : null;
+}
+
+const TEXT_ENCODER = new TextEncoder();
+
+// Constant-time for equal lengths; a length mismatch still walks the expected token.
+function tokensEqual(expected, presented) {
+  const a = TEXT_ENCODER.encode(String(expected));
+  const b = TEXT_ENCODER.encode(String(presented));
+  let diff = a.length ^ b.length;
+  for (let i = 0; i < a.length; i += 1) {
+    diff |= a[i] ^ (i < b.length ? b[i] : 0);
+  }
+  return diff === 0;
+}
+
+function matchesAny(tokens, presented) {
+  let matched = false;
+  tokens.forEach((token) => {
+    if (tokensEqual(token, presented)) matched = true;
+  });
+  return matched;
+}
+
+function knownTokens() {
+  return [OPS_API_AUTH_TOKEN, OPS_RUNTIME_AUTH_TOKEN].filter((token, index, all) => token && all.indexOf(token) === index);
 }
 
 function requiredTokensForPath(path) {
@@ -1984,53 +2182,72 @@ function requiredTokensForPath(path) {
   return tokens;
 }
 
+/** Why proxy mode cannot serve, or null. The Node server refuses to start on it; a Worker answers 401. */
+export function inboundAuthProblem() {
+  if (INBOUND_AUTH_REQUIRED && !OPS_API_AUTH_TOKEN) {
+    return 'proxy mode needs a token: set OPS_API_AUTH_TOKEN, or OPS_UPSTREAM_AUTH_TOKEN (the validator token, '
+      + 'which then also guards /ops/v1/*)';
+  }
+  return null;
+}
+
+function sendUnauthorized(res, message) {
+  sendJson(res, 401, {
+    version: 'v1',
+    generatedAt: nowIso(),
+    error: { code: 'UNAUTHORIZED', message, retryable: false },
+  }, { 'www-authenticate': 'Bearer' });
+}
+
 function authorizeRequest(req, res, path) {
+  const problem = inboundAuthProblem();
+  if (problem) {
+    sendUnauthorized(res, `OPS proxy has no token configured; ${problem}`);
+    return false;
+  }
   const requiredTokens = requiredTokensForPath(path);
   if (requiredTokens.length === 0) {
     return true;
   }
 
-  const provided = readBearerToken(req.headers.authorization);
+  const provided = readPresentedToken(req.headers.authorization);
   if (!provided) {
-    sendJson(res, 401, {
-      version: 'v1',
-      generatedAt: nowIso(),
-      error: {
-        code: 'UNAUTHORIZED',
-        message: isRuntimeLane(path)
-          ? 'Bearer token required for /ops/v1/runtime/*'
-          : 'Bearer token required for /ops/v1/*',
-        retryable: false,
-      },
-    });
+    sendUnauthorized(res, isRuntimeLane(path)
+      ? 'Bearer token required for /ops/v1/runtime/*'
+      : 'Bearer token required for /ops/v1/*');
     return false;
   }
 
-  if (!requiredTokens.includes(provided)) {
-    sendJson(res, 403, {
-      version: 'v1',
-      generatedAt: nowIso(),
-      error: {
-        code: 'FORBIDDEN',
-        message: isRuntimeLane(path)
-          ? 'Operator token required for /ops/v1/runtime/*'
-          : 'Provided token is not permitted for /ops/v1/*',
-        retryable: false,
-      },
-    });
+  if (matchesAny(requiredTokens, provided)) {
+    return true;
+  }
+
+  if (!matchesAny(knownTokens(), provided)) {
+    sendUnauthorized(res, 'Invalid token');
     return false;
   }
 
-  return true;
+  // A valid token that this lane does not accept (the API token on the operator-only runtime lane).
+  sendJson(res, 403, {
+    version: 'v1',
+    generatedAt: nowIso(),
+    error: {
+      code: 'FORBIDDEN',
+      message: 'Operator token required for /ops/v1/runtime/*',
+      retryable: false,
+    },
+  });
+  return false;
 }
 
-function sendJson(res, status, payload) {
+function sendJson(res, status, payload, extraHeaders = {}) {
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
     'cache-control': 'no-store',
     'access-control-allow-origin': '*',
     'access-control-allow-methods': 'GET,OPTIONS',
     'access-control-allow-headers': 'content-type,authorization',
+    ...extraHeaders,
   });
   res.end(JSON.stringify(payload));
 }
@@ -2632,6 +2849,12 @@ export function handle(req, res) {
     return;
   }
 
+  if (MODE === 'static') {
+    // Static mode serves fixtures only: it never calls upstream, which is why it needs no inbound token.
+    notFound(res);
+    return;
+  }
+
   (async () => {
     try {
       if (path === '/ops/v1/overview') {
@@ -2853,13 +3076,20 @@ function isDirectNodeExecution() {
 }
 
 async function startNodeServer() {
+  const problem = inboundAuthProblem();
+  if (problem) {
+    // eslint-disable-next-line no-console
+    console.error(`Ops API adapter not started: ${problem}`);
+    process.exitCode = 1;
+    return;
+  }
   const http = await import('node:http');
   const server = http.createServer(handle);
   server.listen(PORT, HOST, () => {
     // eslint-disable-next-line no-console
     console.log(`Ops API adapter listening on http://${HOST}:${PORT}`);
     // eslint-disable-next-line no-console
-    console.log(`Mode=${MODE} Upstream=${UPSTREAM_BASE}`);
+    console.log(`Mode=${MODE} Upstream=${UPSTREAM_BASE} InboundAuth=${OPS_API_AUTH_SOURCE}`);
   });
 }
 
