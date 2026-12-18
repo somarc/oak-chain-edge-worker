@@ -40,6 +40,12 @@ Proxy mode serves what the validator guards with its token, so every `/ops/v1/*`
 
 Static mode serves fixtures only, never calls upstream, and needs no token unless `OPS_API_AUTH_TOKEN` is set.
 
+## Contract
+
+[`openapi.yaml`](openapi.yaml) describes the `/ops/v1/*` contract this worker publishes. The validator's own source
+routes are described in
+[`oak-segment-consensus/docs/openapi-validator-source.yaml`](https://github.com/somarc/jackrabbit-oak/blob/trunk/oak-segment-consensus/docs/openapi-validator-source.yaml).
+
 ## Health Check
 
 ```bash
