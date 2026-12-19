@@ -1404,7 +1404,6 @@ function staticExplorerWalletDetail(walletAddress) {
       totalWrites: 0,
       walletCreated: Date.now(),
       lastWrite: Date.now(),
-      nodeType: 'WALLET',
     },
     recentContent: [],
   };
