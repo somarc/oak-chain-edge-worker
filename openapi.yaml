@@ -353,11 +353,36 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '502':
           $ref: '#/components/responses/UpstreamUnavailable'
-  /ops/v1/explorer/proposal/{proposalId}:
+  /ops/v1/explorer/proposals/{proposalId}:
     get:
       tags: [Explorer]
       summary: Explorer proposal detail projection.
+      description: Projects the validator's `GET /v1/proposals/{proposalId}/status`.
       operationId: getOpsExplorerProposalDetail
+      parameters:
+        - name: proposalId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          $ref: '#/components/responses/OpsOk'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '502':
+          $ref: '#/components/responses/UpstreamUnavailable'
+  /ops/v1/explorer/proposal/{proposalId}:
+    get:
+      tags: [Explorer]
+      summary: Explorer proposal detail projection (singular alias).
+      description: Alias of `GET /ops/v1/explorer/proposals/{proposalId}`, kept for existing callers.
+      operationId: getOpsExplorerProposalDetailAlias
+      deprecated: true
       parameters:
         - name: proposalId
           in: path
